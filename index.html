@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AR Gesture Shooter</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            user-select: none;
+        }
+
+        /* Layers */
+        #video-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 0;
+            transform: scaleX(-1); /* Mirror effect */
+            opacity: 0.6; /* Dim video to make game elements pop */
+            filter: grayscale(40%);
+        }
+
+        #video-element {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        #game-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+        }
+
+        /* UI Overlay */
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 2;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+
+        .hud-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+        }
+
+        .score-box {
+            color: #00ffcc;
+            font-size: 32px;
+            font-weight: bold;
+            text-shadow: 0 0 10px rgba(0, 255, 204, 0.7);
+        }
+
+        .status-box {
+            color: white;
+            text-align: right;
+        }
+
+        .gesture-icon {
+            font-size: 40px;
+            margin-bottom: 5px;
+            opacity: 0.8;
+        }
+
+        .instruction {
+            font-size: 14px;
+            color: #aaa;
+            background: rgba(0,0,0,0.5);
+            padding: 5px 10px;
+            border-radius: 4px;
+        }
+
+        /* Loading Screen */
+        #loading-screen {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: #000;
+            color: #00ffcc;
+            z-index: 999;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            transition: opacity 0.5s;
+        }
+
+        .spinner {
+            width: 50px;
+            height: 50px;
+            border: 5px solid #333;
+            border-top: 5px solid #00ffcc;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+        #start-btn {
+            margin-top: 20px;
+            padding: 15px 40px;
+            background: #00ffcc;
+            color: #000;
+            border: none;
+            font-size: 18px;
+            font-weight: bold;
+            cursor: pointer;
+            border-radius: 30px;
+            display: none; /* Hidden until loaded */
+            box-shadow: 0 0 20px rgba(0, 255, 204, 0.5);
+        }
+
+        #start-btn:hover {
+            background: #fff;
+            transform: scale(1.05);
+        }
+
+        /* Floating Text */
+        .floating-text {
+            position: absolute;
+            color: #fff;
+            font-weight: bold;
+            font-size: 24px;
+            pointer-events: none;
+            animation: floatUp 1s forwards;
+            text-shadow: 0 0 5px black;
+        }
+
+        @keyframes floatUp {
+            0% { transform: translateY(0) scale(1); opacity: 1; }
+            100% { transform: translateY(-50px) scale(1.5); opacity: 0; }
+        }
+    </style>
+
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    
+    <!-- MediaPipe Hands: Use jsdelivr for stability, but pinned to the version requested -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <!-- Loading Overlay -->
+    <div id="loading-screen">
+        <div class="spinner"></div>
+        <div id="loading-text">Loading System...</div>
+        <button id="start-btn">START MISSION</button>
+    </div>
+
+    <!-- Video Background -->
+    <div id="video-container">
+        <video id="video-element" playsinline></video>
+    </div>
+
+    <!-- 3D Game Layer -->
+    <canvas id="game-canvas"></canvas>
+
+    <!-- UI Overlay -->
+    <div id="ui-layer">
+        <div class="hud-top">
+            <div class="score-box">SCORE: <span id="score">0</span></div>
+            <div class="status-box">
+                <div id="gesture-indicator" class="gesture-icon">✋</div>
+                <div class="instruction">INDEX to Aim<br>THUMB to Shoot</div>
+            </div>
+        </div>
+    </div>
+
+<script>
+/**
+ * AR GESTURE SHOOTER
+ * -------------------
+ * Architecture:
+ * 1. AI Loop (MediaPipe): Runs on requestAnimationFrame but throttled to save CPU.
+ * 2. Game Loop (Three.js): Runs at full 60fps for smooth animations.
+ * 3. State Manager: Bridges the two loops.
+ */
+
+// --- Global Configuration ---
+const CONFIG = {
+    camera: { width: 1280, height: 720 },
+    aiThrottle: 60, // ms between detections (approx 15-20 fps for AI, enough for tracking)
+    gameSpeed: 1.0,
+    spawnRate: 4, // maintain this many enemies
+    magnetRadius: 0.15 // Normalized screen space (0-1)
+};
+
+// --- State Management ---
+const state = {
+    score: 0,
+    isPlaying: false,
+    handDetected: false,
+    fingerPos: { x: 0, y: 0 }, // Normalized 0-1
+    isShooting: false, // Thumb down gesture
+    lastShootTime: 0,
+    shootCooldown: 250, // ms
+    modelLoaded: false,
+    enemies: [], // Array of Three.js meshes
+    particles: [], // Array of particle systems
+    floatingTexts: []
+};
+
+// --- Audio System (Synthesizer) ---
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+function playSound(type) {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    if (type === 'shoot') {
+        // Laser pew
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(800, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 0.15);
+        gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.15);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.15);
+    } else if (type === 'hit') {
+        // Explosion/Impact
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.2);
+        gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.2);
+    }
+}
+
+// --- Three.js Setup ---
+const canvas = document.getElementById('game-canvas');
+const renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.z = 5;
+
+// Lights
+const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+scene.add(ambientLight);
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(5, 5, 5);
+scene.add(dirLight);
+
+// --- Game Objects ---
+
+// Crosshair (The visual representation of the finger)
+const crosshairGeo = new THREE.RingGeometry(0.08, 0.1, 32);
+const crosshairMat = new THREE.MeshBasicMaterial({ color: 0x00ffcc, transparent: true, opacity: 0.8 });
+const crosshair = new THREE.Mesh(crosshairGeo, crosshairMat);
+scene.add(crosshair);
+
+// Laser Line
+const laserMat = new THREE.LineBasicMaterial({ color: 0xff0055, linewidth: 2, transparent: true, opacity: 0.6 });
+const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -3, 2), new THREE.Vector3(0, 0, 0)]);
+const laser = new THREE.Line(laserGeo, laserMat);
+scene.add(laser);
+
+// Enemy Factory
+function spawnEnemy() {
+    // Disc shape
+    const geometry = new THREE.CylinderGeometry(0.5, 0.5, 0.1, 32);
+    geometry.rotateX(Math.PI / 2); // Face camera
+    const material = new THREE.MeshPhongMaterial({ 
+        color: new THREE.Color(`hsl(${Math.random() * 360}, 100%, 50%)`),
+        shininess: 100 
+    });
+    const enemy = new THREE.Mesh(geometry, material);
+
+    // Random spawn position at edges
+    const angle = Math.random() * Math.PI * 2;
+    const radius = 8 + Math.random() * 2;
+    enemy.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, -5 - Math.random() * 5);
+    
+    // Custom properties
+    enemy.userData = {
+        speed: 0.02 + Math.random() * 0.03,
+        rotSpeed: 0.05 + Math.random() * 0.05
+    };
+
+    scene.add(enemy);
+    state.enemies.push(enemy);
+}
+
+// Particle Effect for Hits
+function spawnExplosion(position, color) {
+    const particleCount = 20;
+    const geometry = new THREE.BufferGeometry();
+    const positions = [];
+    const velocities = [];
+
+    for (let i = 0; i < particleCount; i++) {
+        positions.push(position.x, position.y, position.z);
+        velocities.push(
+            (Math.random() - 0.5) * 0.5,
+            (Math.random() - 0.5) * 0.5,
+            (Math.random() - 0.5) * 0.5
+        );
+    }
+
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    
+    const material = new THREE.PointsMaterial({ 
+        color: color, 
+        size: 0.2, 
+        transparent: true 
+    });
+    
+    const points = new THREE.Points(geometry, material);
+    points.userData = { velocities: velocities, life: 1.0 };
+    scene.add(points);
+    state.particles.push(points);
+}
+
+// Floating Text Effect
+function spawnFloatingText(text, x, y, color) {
+    const div = document.createElement('div');
+    div.className = 'floating-text';
+    div.innerText = text;
+    div.style.left = `${x}px`;
+    div.style.top = `${y}px`;
+    div.style.color = color;
+    document.getElementById('ui-layer').appendChild(div);
+
+    // Cleanup after animation
+    setTimeout(() => div.remove(), 1000);
+}
+
+// --- Main App Logic (Wrapped in window.onload) ---
+let hands; // Global hands reference
+
+// Main initialization function
+async function initApp() {
+    const videoElement = document.getElementById('video-element');
+    const loadingText = document.getElementById('loading-text');
+    const startBtn = document.getElementById('start-btn');
+    const gestureIcon = document.getElementById('gesture-indicator');
+
+    loadingText.innerText = "Initializing AI Model...";
+
+    // 1. Initialize MediaPipe Hands
+    // Using jsdelivr for the specific version to match the script tag
+    try {
+        hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.6
+        });
+
+        hands.onResults(onHandResults);
+    } catch (e) {
+        console.error("Failed to initialize Hands:", e);
+        loadingText.innerText = "Error: AI Init Failed";
+        return;
+    }
+
+    // 2. Camera Start
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+                facingMode: 'user',
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
+            }
+        });
+        videoElement.srcObject = stream;
+        await new Promise(resolve => videoElement.onloadedmetadata = resolve);
+        videoElement.play();
+        
+        // Camera is ready, now wait for AI
+        checkModelReady(videoElement, loadingText, startBtn);
+    } catch (e) {
+        loadingText.innerText = "Camera Access Denied: " + e.message;
+        loadingText.style.color = "red";
+    }
+
+    // 3. Bind Start Button
+    startBtn.addEventListener('click', () => {
+        document.getElementById('loading-screen').style.opacity = 0;
+        setTimeout(() => {
+            document.getElementById('loading-screen').style.display = 'none';
+            state.isPlaying = true;
+            
+            // Start Loops
+            gameLoop();
+            aiLoop(videoElement);
+            
+            // Audio context requires user gesture
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        }, 500);
+    });
+}
+
+// Helper to check if model is actually processing
+function checkModelReady(videoElement, loadingText, startBtn) {
+    loadingText.innerText = "Warming up AI...";
+    
+    // We poll until we can send without error
+    const warmer = setInterval(async () => {
+        if (videoElement.readyState >= 2) {
+            try {
+                await hands.send({image: videoElement});
+                clearInterval(warmer);
+                state.modelLoaded = true;
+                loadingText.innerText = "SYSTEM READY";
+                document.querySelector('.spinner').style.display = 'none';
+                startBtn.style.display = 'block';
+            } catch (e) {
+                // waiting...
+                console.log("Waiting for model warmup...");
+            }
+        }
+    }, 500);
+}
+
+// --- Game Logic: Gesture Handling ---
+function onHandResults(results) {
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        state.handDetected = true;
+        const landmarks = results.multiHandLandmarks[0];
+
+        // 1. Aiming: Index finger tip (Landmark 8)
+        // Flip x because video is mirrored
+        const rawX = 1 - landmarks[8].x; 
+        const rawY = landmarks[8].y;
+
+        state.fingerPos.x = rawX;
+        state.fingerPos.y = rawY;
+
+        // 2. Gesture Detection: Pistol
+        // Compare distance between Thumb Tip (4) and Index MCP (5)
+        const thumbTip = landmarks[4];
+        const indexMCP = landmarks[5];
+
+        const dx = thumbTip.x - indexMCP.x;
+        const dy = thumbTip.y - indexMCP.y;
+        const distance = Math.sqrt(dx*dx + dy*dy);
+
+        const isThumbDown = distance < 0.08;
+
+        const gestureIcon = document.getElementById('gesture-indicator');
+        if (isThumbDown) {
+            gestureIcon.innerText = "🔫"; // Shooting
+            if (!state.isShooting && Date.now() - state.lastShootTime > state.shootCooldown) {
+                fireShot();
+            }
+            state.isShooting = true;
+        } else {
+            gestureIcon.innerText = "✋"; // Aiming
+            state.isShooting = false;
+        }
+
+    } else {
+        state.handDetected = false;
+    }
+}
+
+function fireShot() {
+    state.lastShootTime = Date.now();
+    playSound('shoot');
+
+    // Convert aim position to Raycaster
+    const mouse = new THREE.Vector2(
+        (state.fingerPos.x * 2) - 1,
+        -(state.fingerPos.y * 2) + 1
+    );
+
+    // Apply Magnetic Aim Assist
+    let closestEnemy = null;
+    let minDist = CONFIG.magnetRadius;
+
+    state.enemies.forEach(enemy => {
+        const screenPos = enemy.position.clone().project(camera);
+        const dist = Math.sqrt(Math.pow(screenPos.x - mouse.x, 2) + Math.pow(screenPos.y - mouse.y, 2));
+        
+        if (dist < minDist) {
+            minDist = dist;
+            closestEnemy = enemy;
+        }
+    });
+
+    let hit = false;
+    
+    if (closestEnemy) {
+        hit = true;
+        destroyEnemy(closestEnemy);
+    } else {
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera(mouse, camera);
+        const intersects = raycaster.intersectObjects(state.enemies);
+        if (intersects.length > 0) {
+            hit = true;
+            destroyEnemy(intersects[0].object);
+        }
+    }
+
+    // Visual feedback
+    laser.material.opacity = 1;
+    laser.material.color.setHex(0xffffff);
+    
+    const screenX = state.fingerPos.x * window.innerWidth;
+    const screenY = state.fingerPos.y * window.innerHeight;
+    
+    if (hit) {
+        spawnFloatingText("HIT!", screenX, screenY, "#00ffcc");
+    } else {
+        spawnFloatingText("MISS", screenX, screenY, "#ff3333");
+    }
+}
+
+function destroyEnemy(enemy) {
+    spawnExplosion(enemy.position, enemy.material.color);
+    playSound('hit');
+    
+    scene.remove(enemy);
+    state.enemies = state.enemies.filter(e => e !== enemy);
+    
+    state.score += 100;
+    document.getElementById('score').innerText = state.score;
+}
+
+// --- Main Loops ---
+
+let lastAiRun = 0;
+async function aiLoop(videoElement) {
+    if (!state.isPlaying) return;
+
+    const now = Date.now();
+    if (now - lastAiRun >= CONFIG.aiThrottle) {
+        if (videoElement.readyState === 4) { 
+            try {
+                await hands.send({image: videoElement});
+                lastAiRun = now;
+            } catch (e) {
+                console.error("MediaPipe Error:", e);
+            }
+        }
+    }
+    requestAnimationFrame(() => aiLoop(videoElement));
+}
+
+function gameLoop() {
+    requestAnimationFrame(gameLoop);
+
+    if (!state.isPlaying) return;
+
+    // Spawning
+    if (state.enemies.length < CONFIG.spawnRate) {
+        spawnEnemy();
+    }
+
+    // Enemies
+    state.enemies.forEach(enemy => {
+        const dir = new THREE.Vector3(0, 0, 0).sub(enemy.position).normalize();
+        enemy.position.add(dir.multiplyScalar(enemy.userData.speed));
+        
+        enemy.rotation.x += enemy.userData.rotSpeed;
+        enemy.rotation.y += enemy.userData.rotSpeed;
+
+        if (enemy.position.length() < 1) {
+            scene.remove(enemy);
+            state.enemies = state.enemies.filter(e => e !== enemy);
+        }
+    });
+
+    // Particles
+    state.particles.forEach(p => {
+        const positions = p.geometry.attributes.position.array;
+        const vels = p.userData.velocities;
+        
+        for (let i = 0; i < positions.length; i += 3) {
+            positions[i] += vels[i];
+            positions[i+1] += vels[i+1];
+            positions[i+2] += vels[i+2];
+        }
+        p.geometry.attributes.position.needsUpdate = true;
+        p.userData.life -= 0.02;
+        p.material.opacity = p.userData.life;
+        
+        if (p.userData.life <= 0) {
+            scene.remove(p);
+            state.particles = state.particles.filter(sys => sys !== p);
+        }
+    });
+
+    // Crosshair & Laser
+    if (state.handDetected) {
+        const vector = new THREE.Vector3(
+            (state.fingerPos.x * 2) - 1,
+            -(state.fingerPos.y * 2) + 1,
+            0.5
+        );
+        vector.unproject(camera);
+        const dir = vector.sub(camera.position).normalize();
+        const distance = -camera.position.z / dir.z; 
+        const pos = camera.position.clone().add(dir.multiplyScalar(distance));
+        
+        crosshair.position.lerp(pos, 0.2);
+
+        // Visual snap
+        state.enemies.forEach(enemy => {
+            if (pos.distanceTo(enemy.position) < 1.5) {
+                crosshair.position.lerp(enemy.position, 0.3);
+                crosshair.material.color.setHex(0xff0000); 
+                crosshair.scale.setScalar(1.2);
+            } else {
+                crosshair.material.color.setHex(0x00ffcc);
+                crosshair.scale.setScalar(1.0);
+            }
+        });
+
+        const positions = laser.geometry.attributes.position.array;
+        positions[0] = 0.5 * (state.fingerPos.x * 2 - 1); 
+        positions[1] = -3;
+        positions[2] = 4;
+        positions[3] = crosshair.position.x;
+        positions[4] = crosshair.position.y;
+        positions[5] = crosshair.position.z;
+        laser.geometry.attributes.position.needsUpdate = true;
+        
+        if (laser.material.opacity > 0.3) laser.material.opacity -= 0.1;
+    }
+
+    renderer.render(scene, camera);
+}
+
+// Resize handler
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// STARTUP
+// Use window.onload to ensure the MediaPipe script tag has finished loading
+window.addEventListener('load', () => {
+    if (typeof Hands === 'undefined') {
+        document.getElementById('loading-text').innerText = "Error: MediaPipe Hands script failed to load.";
+        return;
+    }
+    initApp();
+});
+
+</script>
+</body>
+</html>
